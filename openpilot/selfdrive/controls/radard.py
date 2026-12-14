@@ -182,6 +182,13 @@ def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capn
   return lead_dict
 
 
+def low_speed_override_allowed(CP: structs.CarParams, CP_SP: structs.CarParamsSP) -> bool:
+  # the EV6 front radar read through the radar keep-alive (HyundaiRadarKeepAliveTracks) reports stationary
+  # clutter in the path (road markings, the curb line): on its road test the low-speed rule made such points the lead,
+  # with no camera lead, for 10% of the drive. Its tracks only refine leads the camera sees.
+  return not (CP.brand == "hyundai" and CP_SP.flags & HyundaiFlagsSP.RADAR_KEEPALIVE_TRACKS)
+
+
 def get_custom_yrel(CP: structs.CarParams, CP_SP: structs.CarParamsSP, lead_dict: dict[str, Any],
                     lead_msg: capnp._DynamicStructReader) -> dict[str, Any]:
   if CP.brand == "hyundai" and (CP_SP.flags & HyundaiFlagsSP.ENHANCED_SCC or
@@ -209,6 +216,7 @@ class RadarD:
     self.radar_state_valid = False
 
     self.ready = False
+    self.low_speed_override = low_speed_override_allowed(CP, CP_SP)
 
   def update(self, sm: messaging.SubMaster, rr: car.RadarData):
     self.ready = sm.seen['modelV2']
@@ -258,7 +266,7 @@ class RadarD:
           self.lead_prob_filters[i].update(lead_prob)
 
       self.radar_state.leadOne = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[0], model_v_ego, self.lead_prob_filters[0].x,
-                                          self.CP, self.CP_SP, low_speed_override=True)
+                                          self.CP, self.CP_SP, low_speed_override=self.low_speed_override)
       self.radar_state.leadTwo = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[1], model_v_ego, self.lead_prob_filters[1].x,
                                           self.CP, self.CP_SP, low_speed_override=False)
 
