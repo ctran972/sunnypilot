@@ -2,6 +2,7 @@
 import math
 import numpy as np
 from collections import deque
+from collections.abc import Callable
 from typing import Any
 
 import capnp
@@ -137,6 +138,99 @@ def match_vision_to_track(v_ego: float, lead: capnp._DynamicStructReader, tracks
     return None
 
 
+# the radar keep-alive tracks (Hyundai HDA II): on a 2023 Kia EV6's road test the lead flipped between the radar's distance
+# and the camera's 10 times a minute, nearly all for the same car. The driving model's xStd and vStd are pinned at ~6e4,
+# so match_vision_to_track's prob() ranks tracks by lateral offset alone and its pick is often another track, not sane,
+# while the one it matched last still is. StickyMatch keeps that track on such frames, only while it is unambiguous: the
+# radar measures it (not coasting), it passes upstream's distance gate, is still the camera's lead by speed, lane and the
+# camera's usual reading of it, no other track is a candidate, and upstream matched it within STICKY_HOLD. Otherwise it
+# lets go (the camera's lead, as upstream): it never picks a track upstream didn't, and any match upstream finds wins
+STICKY_LAT = (1.5, 1.8)  # m from the camera's lead: at least, at most (in its lane, however unsure the camera is)
+# m/s from the camera's lead speed (not from vStd, pinned): the track may be up to [0] slower while the lead brakes (the
+# model's speed lags it), else [1] either way; same-car p99 on the logged drives 2.0-2.8
+STICKY_SPEED = (8.0, 3.0)
+STICKY_BRAKING = -1.0  # m/s^2: the camera's lead, or the track, braking
+# usual reading: the track's distance over the camera's (its bias is about proportional), learnt from upstream's matches
+# only: the first STICKY_RATIO_FIRST averaged (no hold before them: a stray match isn't held), then low-passed slowly
+# from those within half of STICKY_JUMP of it, so a slow drift is learnt and a step to another car isn't, though
+# upstream keeps matching the track (kept per track, across holds). A reading STICKY_JUMP off it (of the distance, m
+# floor), either way, may be another car (one cut in with no track yet, or the camera's lead now beyond it): not held
+STICKY_JUMP = (0.15, 1.5)
+STICKY_RATIO_FIRST, STICKY_RATIO_ALPHA = 10, 0.02
+STICKY_HOLD = 2.0  # s held at most since upstream last matched the track: whatever else goes wrong, it ends
+
+
+def track_sane(v_ego: float, lead: capnp._DynamicStructReader, c: Track) -> bool:
+  # match_vision_to_track's sanity gate, for any track
+  offset_vision_dist = lead.x[0] - RADAR_TO_CAMERA
+  dist_sane = abs(c.dRel - offset_vision_dist) < max([(offset_vision_dist)*.25, 5.0])
+  vel_sane = (abs(c.vRel + v_ego - lead.v[0]) < 10) or (v_ego + c.vRel > 3)
+  return dist_sane and vel_sane
+
+
+class StickyMatch:
+  """match_vision_to_track for one lead, keeping the track it matched last while that is unambiguous (above)."""
+  def __init__(self):
+    self.track_id: int | None = None
+    self.held = 0  # frames held since upstream's last match
+    self.ratios: dict[int, tuple[float, int]] = {}  # trackId: (usual reading, upstream's matches learnt from)
+    self.measured: set[int] = set()  # trackIds the radar measures this cycle (RadarPoint.deprecated.measured), set by RadarD
+
+  def reset(self):
+    self.track_id = None
+
+  def __call__(self, v_ego: float, lead: capnp._DynamicStructReader, tracks: dict[int, Track]):
+    vision_dist = lead.x[0] - RADAR_TO_CAMERA
+    for gone in [k for k in self.ratios if k not in tracks]:
+      del self.ratios[gone]
+
+    best = match_vision_to_track(v_ego, lead, tracks)
+    if best is not None:
+      ratio, n = self.ratios.get(best.identifier, (0., 0))
+      reading = best.dRel / max(vision_dist, 1.)
+      if n < STICKY_RATIO_FIRST:
+        n += 1
+        ratio += (reading - ratio) / n
+      elif self.off_usual(best, ratio, vision_dist) < 0.5:
+        ratio += STICKY_RATIO_ALPHA * (reading - ratio)
+      self.ratios[best.identifier] = (ratio, n)
+      self.track_id, self.held = best.identifier, 0
+      return best
+
+    prev = tracks.get(self.track_id) if self.track_id is not None else None
+    ratio, n = self.ratios.get(self.track_id, (0., 0)) if self.track_id is not None else (0., 0)
+    if prev is not None and n >= STICKY_RATIO_FIRST and self.track_id in self.measured and self.held < STICKY_HOLD / DT_MDL and \
+       self.off_usual(prev, ratio, vision_dist) <= 1. and self.plausible(v_ego, lead, prev) and \
+       not any(c is not prev and self.competes(v_ego, lead, c) for c in tracks.values()):
+      self.held += 1
+      return prev
+    self.track_id = None
+    return None
+
+  @staticmethod
+  def off_usual(c: Track, ratio: float, vision_dist: float) -> float:
+    # how far the camera reads the track off its usual, in STICKY_JUMP
+    return abs(c.dRel - ratio * vision_dist) / max(vision_dist * STICKY_JUMP[0], STICKY_JUMP[1])
+
+  @staticmethod
+  def in_lane(lead: capnp._DynamicStructReader, c: Track) -> bool:
+    return abs(c.yRel + lead.y[0]) < min(max(STICKY_LAT[0], 2 * lead.yStd[0]), STICKY_LAT[1])
+
+  @staticmethod
+  def plausible(v_ego: float, lead: capnp._DynamicStructReader, c: Track) -> bool:
+    # the held track: upstream's distance gate, and the camera's lead by speed and lane
+    vision_dist = lead.x[0] - RADAR_TO_CAMERA
+    dv = c.vRel + v_ego - lead.v[0]
+    braking = lead.a[0] < STICKY_BRAKING or c.aLeadK < STICKY_BRAKING
+    return (abs(c.dRel - vision_dist) < max(vision_dist * .25, 5.0) and -STICKY_SPEED[0 if braking else 1] < dv < STICKY_SPEED[1] and
+            StickyMatch.in_lane(lead, c))
+
+  @staticmethod
+  def competes(v_ego: float, lead: capnp._DynamicStructReader, c: Track) -> bool:
+    # another track upstream would accept as the camera's lead, in its lane: the held one is let go (the camera's lead)
+    return track_sane(v_ego, lead, c) and StickyMatch.in_lane(lead, c)
+
+
 def get_RadarState_from_vision(lead_msg: capnp._DynamicStructReader, v_ego: float, model_v_ego: float, lead_prob: float):
   lead_v_rel_pred = lead_msg.v[0] - model_v_ego
   return {
@@ -156,10 +250,10 @@ def get_RadarState_from_vision(lead_msg: capnp._DynamicStructReader, v_ego: floa
 
 def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capnp._DynamicStructReader,
              model_v_ego: float, lead_prob: float, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
-             low_speed_override: bool = True) -> dict[str, Any]:
+             low_speed_override: bool = True, match: Callable[..., Track | None] = match_vision_to_track) -> dict[str, Any]:
   # Determine leads, this is where the essential logic happens
   if len(tracks) > 0 and ready and lead_prob > .5:
-    track = match_vision_to_track(v_ego, lead_msg, tracks)
+    track = match(v_ego, lead_msg, tracks)
   else:
     track = None
 
@@ -217,6 +311,9 @@ class RadarD:
 
     self.ready = False
     self.low_speed_override = low_speed_override_allowed(CP, CP_SP)
+    # the keep-alive tracks: each lead keeps the track it was matched to (StickyMatch); other radars as upstream
+    self.sticky = not self.low_speed_override
+    self.sticky_matches = [StickyMatch(), StickyMatch()]
 
   def update(self, sm: messaging.SubMaster, rr: car.RadarData):
     self.ready = sm.seen['modelV2']
@@ -265,10 +362,17 @@ class RadarD:
         else:
           self.lead_prob_filters[i].update(lead_prob)
 
-      self.radar_state.leadOne = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[0], model_v_ego, self.lead_prob_filters[0].x,
-                                          self.CP, self.CP_SP, low_speed_override=self.low_speed_override)
-      self.radar_state.leadTwo = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[1], model_v_ego, self.lead_prob_filters[1].x,
-                                          self.CP, self.CP_SP, low_speed_override=False)
+      leads = []
+      measured = {pt.trackId for pt in rr.points if pt.deprecated.measured} if self.sticky else set()
+      for i in range(2):
+        self.sticky_matches[i].measured = measured
+        match = self.sticky_matches[i] if self.sticky else match_vision_to_track
+        lead = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[i], model_v_ego, self.lead_prob_filters[i].x, self.CP, self.CP_SP,
+                        low_speed_override=self.low_speed_override if i == 0 else False, match=match)
+        if not (lead.get('present') and lead.get('radar')):
+          self.sticky_matches[i].reset()  # no match tried, or none found
+        leads.append(lead)
+      self.radar_state.leadOne, self.radar_state.leadTwo = leads
 
   def publish(self, pm: messaging.PubMaster):
     assert self.radar_state is not None
