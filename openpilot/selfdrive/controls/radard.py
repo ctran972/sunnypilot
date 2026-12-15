@@ -138,7 +138,7 @@ def match_vision_to_track(v_ego: float, lead: capnp._DynamicStructReader, tracks
     return None
 
 
-# the radar keep-alive tracks (Hyundai HDA II): on a 2023 Kia EV6's road test the lead flipped between the radar's distance
+# the radar keep-alive tracks (Hyundai HDA II): on a 2022 Kia EV6's road test the lead flipped between the radar's distance
 # and the camera's 10 times a minute, nearly all for the same car. The driving model's xStd and vStd are pinned at ~6e4,
 # so match_vision_to_track's prob() ranks tracks by lateral offset alone and its pick is often another track, not sane,
 # while the one it matched last still is. StickyMatch keeps that track on such frames, only while it is unambiguous: the
